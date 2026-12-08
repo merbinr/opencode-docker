@@ -1,40 +1,76 @@
-# OpenCode v2 authorized-pentest toolkit (multi-stage)
-#
-# Stage 1 compiles the Go-based security tools from source; stage 2 is the
-# runtime image. Installations use apt, pip, npm and official installer
-# scripts wherever possible. Tool versions are always latest at build time.
+# syntax=docker/dockerfile:1
 
-# =========================================================================
-# Stage 1 — go-tools: compile the latest Go tools from source
-# (CGO_ENABLED=0 produces static binaries for amd64 + arm64; GOTOOLCHAIN=auto
-# lets each tool pick the Go version it requires, from 1.26 upward)
-# =========================================================================
-FROM golang:1.26-bookworm AS go-tools
+# Remote ADDs are checked for changes even on a warm local build. CI exports
+# release-versions once and supplies it to both builders as a named context.
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS resolve
+WORKDIR /metadata
+ADD https://proxy.golang.org/github.com/projectdiscovery/nuclei/v3/@latest nuclei.json
+ADD https://proxy.golang.org/github.com/projectdiscovery/httpx/@latest httpx.json
+ADD https://proxy.golang.org/github.com/projectdiscovery/subfinder/v2/@latest subfinder.json
+ADD https://proxy.golang.org/github.com/projectdiscovery/katana/@latest katana.json
+ADD https://proxy.golang.org/github.com/ffuf/ffuf/v2/@latest ffuf.json
+ADD https://registry.npmjs.org/@opencode%2Fcli opencode.json
+ADD https://pypi.org/pypi/bbot/json bbot.json
+ADD https://pypi.org/pypi/sqlmap/json sqlmap.json
+ADD https://api.github.com/repos/projectdiscovery/nuclei-templates/commits/main templates.json
+RUN node --input-type=module <<'JS'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+const metadata = name => JSON.parse(readFileSync(`${name}.json`, 'utf8'));
+mkdirSync('/versions');
+function record(name, value, pattern) {
+  if (typeof value !== 'string' || !pattern.test(value)) throw new Error(`Invalid ${name} release: ${value}`);
+  writeFileSync(`/versions/${name}`, `${value}\n`);
+}
+for (const name of ['nuclei', 'httpx', 'subfinder', 'katana', 'ffuf'])
+  record(name, metadata(name).Version, /^v\d+\.\d+\.\d+$/);
+const stableV2 = Object.keys(metadata('opencode').versions).filter(version => /^2\.\d+\.\d+$/.test(version));
+stableV2.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+record('opencode', stableV2.at(-1), /^2\.\d+\.\d+$/);
+for (const name of ['bbot', 'sqlmap']) record(name, metadata(name).info.version, /^\d+(?:\.\d+)+(?:\.post\d+)?$/);
+record('templates', metadata('templates').sha, /^[0-9a-f]{40}$/);
+JS
 
-ENV CGO_ENABLED=0
-ENV GOBIN=/out
-ENV GOTOOLCHAIN=auto
+FROM scratch AS release-versions
+COPY --from=resolve /versions/ /
 
-RUN go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest && \
-    go install github.com/projectdiscovery/httpx/cmd/httpx@latest && \
-    go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest && \
-    go install github.com/projectdiscovery/katana/cmd/katana@latest && \
-    ffuf_version="$(curl -fsSL https://api.github.com/repos/ffuf/ffuf/releases/latest \
-        | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4 | sed 's/^v//')" && \
-    git clone --depth 1 --branch "v${ffuf_version}" https://github.com/ffuf/ffuf.git /src/ffuf && \
-    cd /src/ffuf && \
-    go build -ldflags "-s -w -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION=${ffuf_version} -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION_APPENDIX=" -o /out/ffuf
+FROM golang:1.26-bookworm AS go-base
+ARG TARGETARCH
+ENV CGO_ENABLED=0 GOBIN=/out GOTOOLCHAIN=auto
 
-# =========================================================================
-# Stage 2 — final image
-# =========================================================================
-FROM node:24-bookworm-slim
+# Each stage keys on one version. A locked module mount limits the heavy Go
+# compiles to one at a time per builder; neither cache is in an exported layer.
+FROM go-base AS nuclei
+COPY --from=release-versions /nuclei /version
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
+    go install "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@$(cat /version)"
 
-USER root
+# These modules require Go 1.27.4. Use that verified toolchain directly
+# instead of looking up a newer patch on every fresh builder.
+FROM go-base AS go-modern
+ENV GOTOOLCHAIN=go1.27.4+auto
 
-# ---------------------------------------------------------------------------
-# System packages via apt
-# ---------------------------------------------------------------------------
+FROM go-modern AS httpx
+COPY --from=release-versions /httpx /version
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.27-${TARGETARCH},target=/root/.cache/go-build \
+    go install "github.com/projectdiscovery/httpx/cmd/httpx@$(cat /version)"
+
+FROM go-base AS subfinder
+COPY --from=release-versions /subfinder /version
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
+    go install "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@$(cat /version)"
+
+FROM go-modern AS katana
+COPY --from=release-versions /katana /version
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.27-${TARGETARCH},target=/root/.cache/go-build \
+    if [ "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -lt 3145728 ]; then export GOMAXPROCS=1 GOMEMLIMIT=900MiB; fi; \
+    go install "github.com/projectdiscovery/katana/cmd/katana@$(cat /version)"
+
+FROM go-base AS ffuf
+COPY --from=release-versions /ffuf /version
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
+    version="$(cat /version)" && go install -ldflags "-s -w -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION=${version#v} -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION_APPENDIX=" "github.com/ffuf/ffuf/v2@${version}"
+
+FROM node:24-bookworm-slim AS runtime-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -64,21 +100,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 
-# ---------------------------------------------------------------------------
-# OpenCode v2 via the official install script (latest version)
-# ---------------------------------------------------------------------------
-RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path \
-    && install -m 755 /root/.opencode/bin/opencode /usr/local/bin/opencode \
-    && rm -rf /root/.opencode
+FROM runtime-base AS opencode
+COPY --from=release-versions /opencode /version
+RUN curl -fsSL https://opencode.ai/v2/install -o /tmp/install-opencode \
+    && bash /tmp/install-opencode --version "$(cat /version)" --no-modify-path \
+    && mv /root/.opencode/bin/opencode /usr/local/bin/opencode \
+    && rm /tmp/install-opencode
 
-# ---------------------------------------------------------------------------
-# Go tools compiled in stage 1 (nuclei, httpx, subfinder, katana, ffuf)
-# ---------------------------------------------------------------------------
-COPY --from=go-tools /out/ /usr/local/bin/
+FROM runtime-base AS python-tools
+COPY --from=release-versions /bbot /sqlmap /versions/
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir \
+        "bbot==$(cat /versions/bbot)" "sqlmap==$(cat /versions/sqlmap)" requests beautifulsoup4 lxml urllib3
 
-# ---------------------------------------------------------------------------
-# dalfox v3.2.4 (Rust) via its official .deb, checksum-verified
-# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM runtime-base AS templates
+COPY --from=release-versions /templates /opt/nuclei-templates/.source-revision
+RUN revision="$(cat /opt/nuclei-templates/.source-revision)" \
+    && curl -fsSL "https://codeload.github.com/projectdiscovery/nuclei-templates/tar.gz/${revision}" -o /tmp/templates.tar.gz \
+    && tar -xzf /tmp/templates.tar.gz --strip-components=1 -C /opt/nuclei-templates \
+    && rm /tmp/templates.tar.gz
+
+FROM runtime-base AS runtime
 ARG TARGETARCH
 
 RUN set -eux; \
@@ -109,31 +152,14 @@ RUN npm install -g \
       @playwright/cli@0.1.25 \
     && playwright install --with-deps chromium
 
-# ---------------------------------------------------------------------------
-# Python tooling — isolated venv (first on PATH) so bbot can pip-install
-# its module dependencies at runtime without touching the system interpreter
-# ---------------------------------------------------------------------------
 ENV PATH="/opt/venv/bin:${PATH}"
-
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/pip install --no-cache-dir \
-        bbot \
-        sqlmap \
-        requests \
-        beautifulsoup4 \
-        lxml \
-        urllib3
-
-# ---------------------------------------------------------------------------
-# nuclei-templates — tracking the main branch (fresh templates at build time)
-# ---------------------------------------------------------------------------
-RUN set -eux; \
-    mkdir -p /opt/nuclei-templates; \
-    curl -fsSL "https://codeload.github.com/projectdiscovery/nuclei-templates/tar.gz/refs/heads/main" -o /tmp/nuclei-templates.tar.gz; \
-    tar -xzf /tmp/nuclei-templates.tar.gz --strip-components=1 -C /opt/nuclei-templates; \
-    rm -f /tmp/nuclei-templates.tar.gz
-
 ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates
-
+COPY --link --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
+COPY --link --from=python-tools /opt/venv/ /opt/venv/
+COPY --link --from=nuclei /out/ /usr/local/bin/
+COPY --link --from=httpx /out/ /usr/local/bin/
+COPY --link --from=subfinder /out/ /usr/local/bin/
+COPY --link --from=katana /out/ /usr/local/bin/
+COPY --link --from=ffuf /out/ /usr/local/bin/
+COPY --link --from=templates /opt/nuclei-templates/ /opt/nuclei-templates/
 ENTRYPOINT [ "sh" ]
