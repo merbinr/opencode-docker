@@ -168,4 +168,4 @@ COPY --link --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 COPY --link --from=python-tools /opt/venv/ /opt/venv/
 COPY --link --from=release-tools /out/ /usr/local/bin/
 COPY --link --from=templates /opt/nuclei-templates/ /opt/nuclei-templates/
-ENTRYPOINT [ "sh" ]
+ENTRYPOINT [ "bash" ]
