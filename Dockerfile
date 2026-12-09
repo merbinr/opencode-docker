@@ -1,7 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Remote ADDs are checked for changes even on a warm local build. CI exports
-# release-versions once and supplies it to both builders as a named context.
+# Both target images use the same release metadata resolved on the build platform.
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS resolve
 WORKDIR /metadata
 ADD https://proxy.golang.org/github.com/projectdiscovery/nuclei/v3/@latest nuclei.json
@@ -33,42 +32,52 @@ JS
 FROM scratch AS release-versions
 COPY --from=resolve /versions/ /
 
-FROM golang:1.26-bookworm AS go-base
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS download-base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM download-base AS release-tools
 ARG TARGETARCH
-ENV CGO_ENABLED=0 GOBIN=/out GOTOOLCHAIN=auto
+COPY --from=release-versions /nuclei /httpx /subfinder /katana /ffuf /versions/
+RUN <<'SH'
+set -eu
+case "$TARGETARCH" in amd64|arm64) ;; *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; esac
+mkdir /out
+cd /tmp
+for tool in nuclei httpx subfinder katana ffuf; do
+    tag=$(cat "/versions/$tool")
+    version=${tag#v}
+    echo "Downloading $tool $tag for linux/$TARGETARCH" >&2
+    repository="projectdiscovery/$tool"
+    extension=zip
+    checksums="${tool}_${version}_checksums.txt"
+    case "$tool" in
+        katana) checksums="katana-${version}-checksums.txt" ;;
+        ffuf) repository=ffuf/ffuf; extension=tar.gz ;;
+    esac
+    archive="${tool}_${version}_linux_${TARGETARCH}.${extension}"
+    release_url="https://github.com/$repository/releases/download/$tag"
+    curl -fsSL --retry 3 "$release_url/$archive" -o "$archive"
+    curl -fsSL --retry 3 "$release_url/$checksums" -o checksums.txt
+    awk -v file="$archive" 'NF == 2 && ($2 == file || $2 == "*" file) {print $1 "  " file; matches++}
+        END {if (matches != 1) {print "Expected one checksum for " file > "/dev/stderr"; exit 1}}' \
+        checksums.txt > archive.sha256
+    sha256sum --strict -c archive.sha256
+    case "$extension" in
+        zip) unzip -p "$archive" "$tool" > "/out/$tool" ;;
+        tar.gz) tar -xOzf "$archive" "$tool" > "/out/$tool" ;;
+    esac
+    chmod 0755 "/out/$tool"
+    rm "$archive" checksums.txt archive.sha256
+done
+SH
 
-# Each stage keys on one version. A locked module mount limits the heavy Go
-# compiles to one at a time per builder; neither cache is in an exported layer.
-FROM go-base AS nuclei
-COPY --from=release-versions /nuclei /version
-RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
-    go install "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@$(cat /version)"
-
-# These modules require Go 1.27.4. Use that verified toolchain directly
-# instead of looking up a newer patch on every fresh builder.
-FROM go-base AS go-modern
-ENV GOTOOLCHAIN=go1.27.4+auto
-
-FROM go-modern AS httpx
-COPY --from=release-versions /httpx /version
-RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.27-${TARGETARCH},target=/root/.cache/go-build \
-    go install "github.com/projectdiscovery/httpx/cmd/httpx@$(cat /version)"
-
-FROM go-base AS subfinder
-COPY --from=release-versions /subfinder /version
-RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
-    go install "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@$(cat /version)"
-
-FROM go-modern AS katana
-COPY --from=release-versions /katana /version
-RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.27-${TARGETARCH},target=/root/.cache/go-build \
-    if [ "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -lt 3145728 ]; then export GOMAXPROCS=1 GOMEMLIMIT=900MiB; fi; \
-    go install "github.com/projectdiscovery/katana/cmd/katana@$(cat /version)"
-
-FROM go-base AS ffuf
-COPY --from=release-versions /ffuf /version
-RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,id=go-build-1.26-${TARGETARCH},target=/root/.cache/go-build \
-    version="$(cat /version)" && go install -ldflags "-s -w -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION=${version#v} -X github.com/ffuf/ffuf/v2/pkg/ffuf.VERSION_APPENDIX=" "github.com/ffuf/ffuf/v2@${version}"
+# BBOT's one source-only dependency is Python + data. This wheel is shared by
+# both targets; native Python extensions must come from platform wheels.
+FROM --platform=$BUILDPLATFORM python:3.11-slim-bookworm AS universal-wheel
+RUN printf '%s\n' 'wordninja==2.0.0 --hash=sha256:1a1cc7ec146ad19d6f71941ee82aef3d31221700f0d8bf844136cf8df79d281a' \
+    | python -m pip wheel --no-cache-dir --no-deps --require-hashes -r /dev/stdin -w /wheels \
+    && test -f /wheels/wordninja-2.0.0-py3-none-any.whl
 
 FROM node:24-bookworm-slim AS runtime-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -109,12 +118,13 @@ RUN curl -fsSL https://opencode.ai/v2/install -o /tmp/install-opencode \
 
 FROM runtime-base AS python-tools
 COPY --from=release-versions /bbot /sqlmap /versions/
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/pip install --no-cache-dir \
+RUN --mount=type=bind,from=universal-wheel,source=/wheels,target=/wheels \
+    python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --only-binary=:all: --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --only-binary=:all: --find-links=/wheels --no-cache-dir \
         "bbot==$(cat /versions/bbot)" "sqlmap==$(cat /versions/sqlmap)" requests beautifulsoup4 lxml urllib3
 
-FROM --platform=$BUILDPLATFORM runtime-base AS templates
+FROM download-base AS templates
 COPY --from=release-versions /templates /opt/nuclei-templates/.source-revision
 RUN revision="$(cat /opt/nuclei-templates/.source-revision)" \
     && curl -fsSL "https://codeload.github.com/projectdiscovery/nuclei-templates/tar.gz/${revision}" -o /tmp/templates.tar.gz \
@@ -156,10 +166,6 @@ ENV PATH="/opt/venv/bin:${PATH}"
 ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates
 COPY --link --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 COPY --link --from=python-tools /opt/venv/ /opt/venv/
-COPY --link --from=nuclei /out/ /usr/local/bin/
-COPY --link --from=httpx /out/ /usr/local/bin/
-COPY --link --from=subfinder /out/ /usr/local/bin/
-COPY --link --from=katana /out/ /usr/local/bin/
-COPY --link --from=ffuf /out/ /usr/local/bin/
+COPY --link --from=release-tools /out/ /usr/local/bin/
 COPY --link --from=templates /opt/nuclei-templates/ /opt/nuclei-templates/
 ENTRYPOINT [ "sh" ]

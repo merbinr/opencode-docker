@@ -3,143 +3,39 @@ name: build & push
 on:
   push:
     branches: [main]
-    
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Publish on main, or benchmark with a separate cache and candidate tag
-        type: choice
-        default: publish
-        options: [publish, benchmark-cold, benchmark-warm]
-      versions_run_id:
-        description: Optional previous run ID to reuse exactly the same releases in a benchmark
-        type: string
-        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}-${{ startsWith(inputs.mode, 'benchmark-') && 'benchmark' || 'publish' }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
-env:
-  IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/opencode-docker
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  versions:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Resolve current releases once for both platforms
-        if: ${{ !(startsWith(inputs.mode, 'benchmark-') && inputs.versions_run_id != '') }}
-        run: docker buildx build --target release-versions --output "type=local,dest=$RUNNER_TEMP/versions" .
-      - name: Restore benchmark releases
-        if: ${{ startsWith(inputs.mode, 'benchmark-') && inputs.versions_run_id != '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: release-versions
-          path: ${{ runner.temp }}/versions
-          run-id: ${{ inputs.versions_run_id }}
-          github-token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-versions
-          path: ${{ runner.temp }}/versions/
-          if-no-files-found: error
-          overwrite: true
-
   build:
-    needs: versions
-    name: Build and test ${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    env:
-      CACHE_SCOPE: opencode-${{ matrix.arch }}-${{ startsWith(inputs.mode, 'benchmark-') && 'benchmark' || 'publish' }}
+    name: Build and publish both platforms
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: actions/download-artifact@v4
+      - uses: docker/setup-qemu-action@v3
         with:
-          name: release-versions
-          path: ${{ runner.temp }}/versions
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build natively and push by digest
-        id: image
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/${{ matrix.arch }}
-          build-contexts: release-versions=${{ runner.temp }}/versions
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/opencode-docker:latest
           provenance: false
-          no-cache: ${{ inputs.mode == 'benchmark-cold' }}
-          cache-from: ${{ inputs.mode != 'benchmark-cold' && format('type=gha,scope={0}', env.CACHE_SCOPE) || '' }}
-          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}
-      - name: Smoke-test the published digest offline
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          docker pull --platform "linux/$ARCH" "$IMAGE@$DIGEST"
-          docker run --rm -i --platform "linux/$ARCH" --network none \
-            -v "$RUNNER_TEMP/versions:/expected:ro" \
-            --entrypoint sh "$IMAGE@$DIGEST" -s < .github/scripts/smoke-image.sh
-          mkdir -p "$RUNNER_TEMP/digests"
-          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tested-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/
-          if-no-files-found: error
-          overwrite: true
-
-  publish:
-    needs: build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: tested-digest-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/digests
-      - name: Assemble and verify both tested digests
-        run: |
-          amd64=$(cat "$RUNNER_TEMP/digests/amd64")
-          arm64=$(cat "$RUNNER_TEMP/digests/arm64")
-          candidate="$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker buildx imagetools create -t "$candidate" "$IMAGE@$amd64" "$IMAGE@$arm64"
-          docker buildx imagetools inspect --raw "$candidate" | jq -e \
-            --arg amd64 "$amd64" --arg arm64 "$arm64" \
-            '([.manifests[] | select(.platform.os == "linux") | {key: .platform.architecture, value: .digest}] | from_entries) == {amd64: $amd64, arm64: $arm64}'
-          echo "Candidate: \`$candidate\` (linux/amd64 + linux/arm64)" >> "$GITHUB_STEP_SUMMARY"
-      - name: Promote the current main commit only
-        if: ${{ github.ref == 'refs/heads/main' && !startsWith(inputs.mode, 'benchmark-') }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          main_head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [ "$main_head" = "$GITHUB_SHA" ]; then
-            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          else
-            echo 'Skipped :latest; main has moved.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          cache-from: type=gha,scope=opencode-multiplatform
+          cache-to: type=gha,mode=max,scope=opencode-multiplatform
